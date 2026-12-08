@@ -4,8 +4,7 @@ const MONTHS = ["January", "February", "March", "April", "May", "June", "July", 
 const gallery = document.getElementById("gallery");
 const yearNav = document.getElementById("year-nav");
 const lightbox = document.getElementById("lightbox");
-const lbImg = lightbox.querySelector("img");
-const lbCaption = lightbox.querySelector("figcaption");
+const lbTrack = lightbox.querySelector(".lb-track");
 
 let flat = []; // every photo in display order, for lightbox prev/next
 let list = flat; // the photos the viewer is stepping through (all photos, or one trip)
@@ -132,12 +131,19 @@ function startHero(years) {
   // first slide is the page's main image, so fetch it before the grid thumbnails
   const slides = wide.map((_, i) => el("img", { alt: "", decoding: "async", fetchPriority: i ? "low" : "high" }));
   holder.append(...slides);
-  let i = 0;
+  let i = 0, z = 0;
+  const load = (n) => { const img = slides[n % slides.length]; if (!img.getAttribute("src")) img.src = best(wide[n % slides.length], true); return img; };
+  // The new photo fades in on top while the old one stays fully visible underneath, so the
+  // dark backdrop never shows through mid-fade. The one after is fetched ahead of time.
   const on = (n) => {
-    const img = slides[n];
-    if (!img.getAttribute("src")) img.src = best(wide[n], true);
-    const go = () => { slides.forEach((s) => s.classList.remove("on")); img.classList.add("on"); };
-    img.complete ? requestAnimationFrame(go) : img.addEventListener("load", go, { once: true });
+    const img = load(n);
+    const go = () => {
+      img.style.zIndex = ++z;
+      img.classList.add("on");
+      setTimeout(() => slides.forEach((s) => s !== img && s.classList.remove("on")), 1700);
+      load(n + 1);
+    };
+    img.complete && img.naturalWidth ? requestAnimationFrame(go) : img.addEventListener("load", go, { once: true });
   };
   on(0);
   if (slides.length > 1 && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
@@ -206,21 +212,69 @@ function highlightYearOnScroll() {
   document.querySelectorAll(".year").forEach((s) => observer.observe(s));
 }
 
+// The viewer holds three photos side by side: the previous one, the one on screen and the next one.
+// Swiping drags all three together, so the next photo is already there, loaded, as the finger moves.
+const slots = [-1, 0, 1].map(() => {
+  const img = el("img", { alt: "", decoding: "async" });
+  const fig = el("figure", {}, [img]);
+  lbTrack.append(fig);
+  return { fig, img, p: null };
+});
+const at = (n) => list[(n + list.length) % list.length];
+
+// Put photo `p` in a slot: the grid copy straight away (already loaded), then the sharp one once it is decoded.
+function fill(slot, p) {
+  if (slot.p === p) return;
+  slot.p = p;
+  const want = best(p);
+  slot.img.src = p.thumb || want;
+  slot.img.alt = p.caption || p.label;
+  if (want === slot.img.getAttribute("src")) return;
+  const sharp = new Image();
+  sharp.src = want;
+  sharp.decode().catch(() => {}).then(() => { if (slot.p === p) slot.img.src = want; });
+}
+
+// Slot positions: -1 left of the screen, 0 on it, 1 to the right.
+function place() {
+  slots.forEach((s, k) => {
+    s.fig.style.setProperty("--at", k - 1);
+    s.fig.ariaHidden = k === 1 ? "false" : "true";
+  });
+}
+
 function show(i) {
   current = (i + list.length) % list.length;
+  [-1, 0, 1].forEach((d, k) => fill(slots[k], at(current + d)));
+  place();
+  showInfo();
+}
+
+// The blurred colour wash behind the photo cross-fades to each new photo.
+const ambientBox = lightbox.querySelector(".lb-ambient");
+function ambient(p) {
+  const src = p.small || p.thumb || p.src;
+  const last = ambientBox.lastElementChild;
+  if (last?.dataset.src === src) return;
+  const img = el("img", { alt: "", decoding: "async" });
+  img.dataset.src = src;
+  img.onload = () => {
+    requestAnimationFrame(() => img.classList.add("on"));
+    setTimeout(() => { while (ambientBox.firstElementChild !== img) ambientBox.firstElementChild.remove(); }, 700);
+  };
+  img.src = src;
+  ambientBox.append(img);
+}
+
+// The count, caption, Buy print link and address for the photo on screen.
+function showInfo() {
   const p = list[current];
-  // show the grid copy straight away (already loaded), then swap in the sharp one
-  const want = best(p);
-  lbImg.src = p.thumb || want;
-  const next = new Image();
-  next.onload = () => { if (list[current] === p) lbImg.src = want; };
-  next.src = want;
-  document.getElementById("lb-count").textContent = `${current + 1} / ${list.length}`;
-  lbImg.alt = p.caption || p.label;
-  lbCaption.textContent = p.caption ? `${p.caption} · ${p.label}` : p.label;
+  document.getElementById("lb-count").textContent = `${current + 1} of ${list.length}`;
+  document.getElementById("lb-caption").textContent = p.caption || p.label;
+  document.getElementById("lb-date").textContent = [p.caption ? p.label : "",
+    p.date ? new Date(`${p.date}T00:00:00Z`).toLocaleDateString("en", { weekday: "short", ...SHORT }) : ""].filter(Boolean).join(" · ");
+  ambient(p);
   updateBuyLink(p);
-  // warm the cache for the neighbours
-  [current - 1, current + 1].forEach((n) => { new Image().src = best(list[(n + list.length) % list.length]); });
   // keep the address bar on the photo being shown, so it can be copied and shared
   if (!lightbox.hidden) history.replaceState(null, "", photoHash(p));
 }
@@ -244,7 +298,7 @@ function open(i, items = flat, fromLink = false) {
   // everything behind the viewer is skipped by Tab and screen readers until it closes
   for (const n of document.body.children) if (n !== lightbox && n.tagName !== "SCRIPT") n.inert = true;
   document.body.style.overflow = "hidden";
-  lightbox.querySelector(".lb-close").focus();
+  lightbox.querySelector(".lb-close").focus({ focusVisible: false });
   if (!fromLink) { history.pushState(null, "", photoHash(list[current])); pushed = true; }
   else history.replaceState(null, "", photoHash(list[current]));
 }
@@ -289,7 +343,7 @@ shareBtn.addEventListener("click", async () => {
 lightbox.querySelector(".lb-close").addEventListener("click", close);
 lightbox.querySelector(".lb-prev").addEventListener("click", () => slide(-1));
 lightbox.querySelector(".lb-next").addEventListener("click", () => slide(1));
-lightbox.addEventListener("click", (e) => { if (e.target === lightbox || e.target.tagName === "FIGURE") close(); });
+lightbox.addEventListener("click", (e) => { if (e.target === lightbox || e.target.tagName === "FIGURE" || e.target.classList.contains("lb-track") || e.target.classList.contains("lb-stage")) close(); });
 
 document.addEventListener("keydown", (e) => {
   if (lightbox.hidden) {
@@ -308,41 +362,77 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "ArrowRight") slide(1);
 });
 
-// Moving to the next or previous photo slides the current one away and the new one in from the other side.
-// `from` is how far a swipe has already dragged the photo, so the slide carries on from the finger.
+// Moving to the next or previous photo slides the whole row along by one photo.
+// `from` is how far a swipe has already dragged it, so the slide carries on from the finger.
 const calm = matchMedia("(prefers-reduced-motion: reduce)");
-let sliding = false;
-async function slide(dir, from = 0) {
-  if (sliding) return;
-  if (calm.matches) { lbImg.style.transform = ""; return show(current + dir); }
-  sliding = true;
-  const far = Math.min(innerWidth * 0.4, 320);
-  const ease = "cubic-bezier(.2,.7,.2,1)";
-  await lbImg.animate([{ transform: `translateX(${from}px)`, opacity: 1 - Math.abs(from) / far / 2 }, { transform: `translateX(${-dir * far}px)`, opacity: 0 }],
-    { duration: 170, easing: "ease-in", fill: "forwards" }).finished;
-  lbImg.style.transform = "";
-  show(current + dir);
-  const enter = lbImg.animate([{ transform: `translateX(${dir * far}px)`, opacity: 0 }, { transform: "none", opacity: 1 }], { duration: 300, easing: ease });
-  lbImg.getAnimations().filter((a) => a !== enter).forEach((a) => a.cancel());
-  await enter.finished.catch(() => {});
-  sliding = false;
+const GAP = 24; // space between photos while they slide
+const ease = "cubic-bezier(.22,.8,.26,1)";
+let moving = null; // the slide animation under way, if any
+let done = null; // finishes it: moves the photos round and shows the new one's details
+
+function slide(dir, from = 0, speed = 0) {
+  finishSlide(); // a second swipe or key press during a slide jumps the first one to its end
+  if (list.length < 2) return snapBack(from);
+  if (calm.matches) { lbTrack.style.transform = ""; return step(dir); }
+  const far = lbTrack.clientWidth + GAP;
+  const left = far - Math.abs(from);
+  // a fast flick keeps its speed; otherwise the slide takes about a third of a second
+  const duration = Math.max(160, Math.min(380, speed > 0.4 ? left / speed * 1.6 : 340 * left / far + 60));
+  lbTrack.style.transform = "";
+  moving = lbTrack.animate([{ transform: `translateX(${from}px)` }, { transform: `translateX(${-dir * far}px)` }], { duration, easing: ease, fill: "forwards" });
+  done = () => { moving.cancel(); moving = done = null; step(dir); };
+  moving.finished.then(() => done?.(), () => {});
 }
 
-// On touch screens the photo follows the finger, then slides on or springs back.
-let touchX = null, dragX = 0;
-lightbox.addEventListener("touchstart", (e) => { if (!sliding) { touchX = e.touches[0].clientX; dragX = 0; } }, { passive: true });
-lightbox.addEventListener("touchmove", (e) => {
-  if (touchX === null) return;
-  dragX = e.touches[0].clientX - touchX;
-  lbImg.style.transform = `translateX(${dragX}px)`;
+function finishSlide() { if (done) done(); }
+
+// Rotate the slots so the photo that slid in is in the middle, then load the new neighbour.
+// Nothing that is on screen changes picture, so there is no flash.
+function step(dir) {
+  current = (current + dir + list.length) % list.length;
+  if (dir > 0) slots.push(slots.shift()); else slots.unshift(slots.pop());
+  const edge = dir > 0 ? 2 : 0;
+  fill(slots[edge], at(current + dir));
+  fill(slots[1], list[current]); // only differs in a two-photo list
+  place();
+  showInfo();
+}
+
+function snapBack(from) {
+  lbTrack.style.transform = "";
+  if (from) lbTrack.animate([{ transform: `translateX(${from}px)` }, { transform: "none" }], { duration: 260, easing: ease });
+}
+
+// On touch screens the row of photos follows the finger, then slides on or springs back.
+let touchX = null, touchY = 0, dragX = 0, lastX = 0, lastT = 0, speed = 0, sideways = null;
+lightbox.addEventListener("touchstart", (e) => {
+  if (e.touches.length > 1 || e.target.closest(".lb-top")) { touchX = null; return; } // pinch zoom, or a button
+  finishSlide();
+  touchX = lastX = e.touches[0].clientX; touchY = e.touches[0].clientY;
+  lastT = e.timeStamp; dragX = 0; speed = 0; sideways = null;
 }, { passive: true });
-lightbox.addEventListener("touchend", () => {
+lightbox.addEventListener("touchmove", (e) => {
+  if (touchX === null || e.touches.length > 1) return;
+  const x = e.touches[0].clientX;
+  dragX = x - touchX;
+  if (sideways === null && (Math.abs(dragX) > 6 || Math.abs(e.touches[0].clientY - touchY) > 6))
+    sideways = Math.abs(dragX) > Math.abs(e.touches[0].clientY - touchY);
+  if (!sideways) return;
+  if (e.timeStamp > lastT) { speed = (x - lastX) / (e.timeStamp - lastT); lastX = x; lastT = e.timeStamp; }
+  lbTrack.style.transform = `translateX(${list.length < 2 ? dragX / 3 : dragX}px)`;
+}, { passive: true });
+const endTouch = () => {
   if (touchX === null) return;
   touchX = null;
-  if (Math.abs(dragX) > 50) return slide(dragX < 0 ? 1 : -1, dragX);
-  lbImg.style.transform = "";
-  if (dragX) lbImg.animate([{ transform: `translateX(${dragX}px)` }, { transform: "none" }], { duration: 220, easing: "cubic-bezier(.2,.7,.2,1)" });
-});
+  if (!sideways) return snapBack(0);
+  const flick = Math.abs(speed) > 0.35 && Math.sign(speed) === Math.sign(dragX);
+  if (Math.abs(dragX) > lbTrack.clientWidth * 0.25 || (flick && Math.abs(dragX) > 20)) {
+    return slide(dragX < 0 ? 1 : -1, dragX, Math.abs(speed));
+  }
+  snapBack(dragX);
+};
+lightbox.addEventListener("touchend", endTouch);
+lightbox.addEventListener("touchcancel", endTouch);
 
 // ---- Trips: a card for each trip, and a page with a map of where its photos were taken ----
 
